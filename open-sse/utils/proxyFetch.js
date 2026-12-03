@@ -1,10 +1,69 @@
 import { Readable } from "stream";
-import { MEMORY_CONFIG, ALLOW_INSECURE_TLS_FALLBACK } from "../config/runtimeConfig.js";
+import {
+  MEMORY_CONFIG,
+  ALLOW_INSECURE_TLS_FALLBACK,
+  FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+  STALE_SOCKET_ERROR_CODES,
+  NON_STALE_SOCKET_ERROR_CODES,
+  STALE_SOCKET_ERROR_SUBSTRINGS,
+  resolveKeepAliveTimeouts,
+  isFreshSocketReplayEnabled,
+} from "../config/runtimeConfig.js";
 import { dbg } from "./debugLog.js";
 import { createProxyDispatcher } from "./proxyDispatcher.js";
+import { TLS_ECDH_CURVE } from "../config/tlsConfig.js";
 
 const originalFetch = globalThis.fetch;
 const proxyDispatchers = new Map();
+const directDispatchers = new Map();
+
+export function isStaleSocketError(error) {
+  if (!error || error.name === "AbortError" || isTlsCertError(error)) return false;
+  const code = error?.cause?.code || error?.code || "";
+  if (NON_STALE_SOCKET_ERROR_CODES.has(code)) return false;
+  if (STALE_SOCKET_ERROR_CODES.has(code)) return true;
+  const msg = `${error?.message || ""} ${error?.cause?.message || ""}`.toLowerCase();
+  return STALE_SOCKET_ERROR_SUBSTRINGS.some((sub) => msg.includes(sub));
+}
+
+async function getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout) {
+  const cached = directDispatchers.get(key);
+  if (cached) return cached;
+  const { Agent } = await import("undici");
+  if (directDispatchers.size >= (MEMORY_CONFIG.proxyDispatchersMaxSize || 50)) {
+    directDispatchers.delete(directDispatchers.keys().next().value);
+  }
+  const agent = new Agent({
+    maxHeaderSize: 64 * 1024,
+    connect: { ecdhCurve: TLS_ECDH_CURVE, ...(insecure ? { rejectUnauthorized: false } : {}) },
+    keepAliveTimeout,
+    keepAliveMaxTimeout,
+  });
+  directDispatchers.set(key, agent);
+  return agent;
+}
+
+export function getDirectDispatcher(insecure = false, targetUrl = "") {
+  const { keepAliveTimeout, keepAliveMaxTimeout } = resolveKeepAliveTimeouts(targetUrl);
+  const key = `direct::${insecure ? "insecure" : "secure"}::${keepAliveTimeout}::${keepAliveMaxTimeout}`;
+  return getOrCreateDirectAgent(key, insecure, keepAliveTimeout, keepAliveMaxTimeout);
+}
+
+export function getFreshRetryDispatcher(insecure = false) {
+  const key = `fresh::${insecure ? "insecure" : "secure"}`;
+  return getOrCreateDirectAgent(
+    key,
+    insecure,
+    FRESH_RETRY_KEEPALIVE_TIMEOUT_MS,
+    FRESH_RETRY_KEEPALIVE_TIMEOUT_MS
+  );
+}
+
+export function resetDirectDispatchersForTests() {
+  directDispatchers.clear();
+  proxyDispatchers.clear();
+}
+
 
 // ─── TLS fingerprinting via got-scraping (browser-like JA3) ───────────────
 // Disabled: not in use. Kept commented for future re-enable.
@@ -296,6 +355,36 @@ async function createBypassRequest(parsedUrl, realIP, options) {
     const socket = new net.Socket();
 
     socket.connect(HTTPS_PORT, realIP, () => {
+      // Normalize headers: callers may pass a web Headers instance, whose
+      // spread is empty ({...new Headers()} === {}) — that silently dropped
+      // Content-Type and every other header on bypassed requests.
+      const rawHeaders = options.headers instanceof Headers
+        ? Object.fromEntries(options.headers.entries())
+        : (options.headers ? { ...options.headers } : {});
+      // Serialize the body the way fetch() would. URLSearchParams was being
+      // JSON.stringify'd to "{}" — Google answered every bypassed token
+      // refresh with 400 unsupported_grant_type because the form body never
+      // made it onto the wire.
+      let bodyData = null;
+      if (options.body !== undefined && options.body !== null) {
+        if (typeof options.body === "string" || Buffer.isBuffer(options.body)) {
+          bodyData = options.body;
+        } else if (typeof URLSearchParams !== "undefined" && options.body instanceof URLSearchParams) {
+          bodyData = options.body.toString();
+        } else if (typeof options.body === "object" && typeof options.body.toString === "function" && options.body.toString !== Object.prototype.toString) {
+          // FormData-style / custom body types with a meaningful toString
+          bodyData = options.body.toString();
+        } else {
+          bodyData = JSON.stringify(options.body);
+        }
+      }
+      // fetch() sets Content-Length from the serialized body; a raw socket
+      // request must do the same or servers mis-frame the request.
+      const hasLength = Object.keys(rawHeaders).some((k) => k.toLowerCase() === "content-length");
+      if (bodyData !== null && !hasLength) {
+        rawHeaders["Content-Length"] = String(Buffer.byteLength(bodyData));
+      }
+
       const reqOptions = {
         socket,
         // SNI + cert hostname are validated against the hostname the caller
@@ -308,7 +397,7 @@ async function createBypassRequest(parsedUrl, realIP, options) {
         path: parsedUrl.pathname + parsedUrl.search,
         method: options.method || "POST",
         headers: {
-          ...options.headers,
+          ...rawHeaders,
           Host: parsedUrl.hostname,
         },
       };
@@ -318,7 +407,13 @@ async function createBypassRequest(parsedUrl, realIP, options) {
           ok: res.statusCode >= HTTP_SUCCESS_MIN && res.statusCode < HTTP_SUCCESS_MAX,
           status: res.statusCode,
           statusText: res.statusMessage,
-          headers: new Map(Object.entries(res.headers)),
+          // Case-insensitive lookup, matching the web Headers.get() contract
+          // callers rely on (e.g. headers.get("Content-Type") vs "content-type").
+          headers: new Map(Object.entries(res.headers).map(([k, v]) => [k.toLowerCase(), v])),
+          get: (name) => {
+            const v = Object.entries(res.headers).find(([k]) => k.toLowerCase() === String(name).toLowerCase());
+            return v ? v[1] : null;
+          },
           body: Readable.toWeb(res),
           text: async () => {
             const chunks = [];
@@ -331,8 +426,8 @@ async function createBypassRequest(parsedUrl, realIP, options) {
       });
 
       req.on("error", reject);
-      if (options.body) {
-        req.write(typeof options.body === "string" ? options.body : JSON.stringify(options.body));
+      if (bodyData !== null) {
+        req.write(bodyData);
       }
       req.end();
     });
@@ -503,21 +598,28 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
     }
   }
 
-let directDispatcher = null;
-async function getDirectDispatcher() {
-  if (!directDispatcher) {
-    const { Agent } = await import("undici");
-    directDispatcher = new Agent({
-      maxHeaderSize: 64 * 1024,
-    });
-  }
-  return directDispatcher;
-}
 
   // got-scraping disabled — use native fetch with enlarged maxHeaderSize (64KB)
   // to avoid UND_ERR_HEADERS_OVERFLOW from Google / Cloudflare responses with massive Set-Cookie headers.
-  const dispatcher = options.dispatcher || (await getDirectDispatcher().catch(() => null));
-  return originalFetch(url, dispatcher ? { ...options, dispatcher } : options);
+  const forceFreshSocket = proxyOptions?.forceFreshSocket === true || options?.forceFreshSocket === true;
+  const dispatcher = options.dispatcher || (await (forceFreshSocket ? getFreshRetryDispatcher() : getDirectDispatcher(false, url)).catch(() => null));
+  try {
+    return await originalFetch(url, dispatcher ? { ...options, dispatcher } : options);
+  } catch (err) {
+    if (
+      !proxyUrl
+      && !forceFreshSocket
+      && !options.signal?.aborted
+      && !(options?.body && typeof options.body.getReader === "function" && options.body.locked)
+      && isFreshSocketReplayEnabled()
+      && isStaleSocketError(err)
+    ) {
+      dbg("FETCH", `stale keep-alive socket (${err.cause?.code || err.code || err.message}), retrying on fresh socket: ${url}`);
+      const freshDispatcher = await getFreshRetryDispatcher().catch(() => null);
+      return await originalFetch(url, freshDispatcher ? { ...options, dispatcher: freshDispatcher } : options);
+    }
+    throw err;
+  }
 }
 
 /**

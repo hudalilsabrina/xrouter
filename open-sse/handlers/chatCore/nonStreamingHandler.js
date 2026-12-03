@@ -475,7 +475,7 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   // OpenAI Tool Bridge (opt-in per model): a provider with no native tool
   // support answers in prose. The invocation is already in the model's answer,
   // so promoting it to tool_calls is a format repair, not a guess.
-  if (pluginResult?.isToolBridgeActive && translatedResponse && typeof translatedResponse === "object") {
+  if ((pluginResult?.isToolBridgeActive || pluginResult?.isOpenaiToolBridgeActive) && translatedResponse && typeof translatedResponse === "object") {
     const bridged = bridgeOpenAIChatResponse(translatedResponse, body);
     if (bridged > 0) {
       log?.debug?.("TOOLBRIDGE", `${bridged} call(s) recovered from prose · ${provider}/${model}`);
@@ -536,7 +536,9 @@ export async function handleNonStreamingResponse({ providerResponse, provider, m
   });
 
   // Cache successful non-streaming response if semantic cache is enabled
-  if (semanticCacheEnabled && !stream && translatedResponse) {
+  const hasTools = (body.tools && body.tools.length > 0) || (body.request?.tools && body.request.tools.length > 0);
+  const isCacheableFormat = sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.OPENAI_RESPONSES;
+  if (semanticCacheEnabled && isCacheableFormat && !hasTools && !stream && translatedResponse) {
     try {
       saveToSemanticCache(body, `${provider}/${model}`, translatedResponse);
       if (requestedModel && requestedModel !== `${provider}/${model}`) {

@@ -730,8 +730,13 @@ export default function ProxyPoolsPage() {
   };
 
   const parseProxyLine = (line) => {
-    const trimmed = line.trim();
+    let trimmed = line.trim();
     if (!trimmed) return null;
+
+    // Handle user:pass@host:port without protocol scheme
+    if (trimmed.includes("@") && !trimmed.includes("://")) {
+      trimmed = `http://${trimmed}`;
+    }
 
     if (trimmed.includes("://")) {
       const parsed = new URL(trimmed);
@@ -743,8 +748,28 @@ export default function ProxyPoolsPage() {
     }
 
     const parts = trimmed.split(":");
+    // host:port (2 parts)
+    if (parts.length === 2) {
+      const [host, port] = parts;
+      if (host && port && /^\d+$/.test(port)) {
+        return {
+          proxyUrl: `http://${host}:${port}`,
+          name: `Imported ${host}:${port}`,
+        };
+      }
+    }
+
+    // 4 parts: host:port:user:pass OR user:pass:host:port
     if (parts.length === 4) {
-      const [host, port, username, password] = parts;
+      let host, port, username, password;
+      if (/^\d+$/.test(parts[1])) {
+        [host, port, username, password] = parts;
+      } else if (/^\d+$/.test(parts[3])) {
+        [username, password, host, port] = parts;
+      } else {
+        [host, port, username, password] = parts;
+      }
+
       if (!host || !port || !username || !password) {
         throw new Error("Invalid host:port:user:pass format");
       }
@@ -755,6 +780,10 @@ export default function ProxyPoolsPage() {
         proxyUrl: parsed.toString(),
         name: `Imported ${host}:${port}`,
       };
+    }
+
+    if (parts.length === 3) {
+      throw new Error("Missing port number (format: host:port:user:pass or user:pass@host:port)");
     }
 
     throw new Error("Unsupported format");
@@ -935,7 +964,7 @@ export default function ProxyPoolsPage() {
             </Button>
 
             {showRelayMenu && (
-              <div className="absolute left-0 top-full z-50 mt-1 w-48 rounded-[6px] border border-border bg-surface p-1 shadow-[var(--shadow-elev)] dark:border-border dark:bg-surface-2 sm:left-auto sm:right-0">
+              <div className="absolute left-0 top-full z-50 mt-1 w-48 rounded-md border border-border bg-surface p-1 shadow-[var(--shadow-elev)] dark:border-border dark:bg-surface-2 sm:left-auto sm:right-0">
                 <button
                   onClick={() => {
                     openCloudflareModal();
@@ -1016,7 +1045,7 @@ export default function ProxyPoolsPage() {
       {/* Dedicated Harvester Tier (Bertingkat: Rapih & Lega) */}
       <div className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2/60 p-3 sm:flex-row sm:items-center sm:justify-between shadow-xs">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-[6px] border border-primary/30 bg-primary/10 text-primary">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-md border border-primary/30 bg-primary/10 text-primary">
             <span className="material-symbols-outlined text-[19px]">sensors</span>
           </div>
           <div className="min-w-0 flex flex-col">
@@ -1037,7 +1066,7 @@ export default function ProxyPoolsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0 pt-2 sm:pt-0 border-t border-border/50 sm:border-t-0">
-          <div className="flex items-center gap-1.5 rounded-[6px] border border-border bg-surface px-2.5 py-1 text-xs">
+          <div className="flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-xs">
             <label className="text-text-muted font-mono text-xs whitespace-nowrap">Target:</label>
             <input
               type="number"
@@ -1051,7 +1080,7 @@ export default function ProxyPoolsPage() {
             />
           </div>
 
-          <div className="flex items-center gap-1.5 rounded-[6px] border border-border bg-surface px-2.5 py-1 text-xs">
+          <div className="flex items-center gap-1.5 rounded-md border border-border bg-surface px-2.5 py-1 text-xs">
             <label className="text-text-muted font-mono text-xs whitespace-nowrap">Loop:</label>
             <select
               value={harvestLoopMinutes}
@@ -1085,7 +1114,7 @@ export default function ProxyPoolsPage() {
       {/* Dedicated Auto-Scan Pruner Tier (Auto-delete dead proxies in background) */}
       <div className="flex flex-col gap-2 rounded-lg border border-border bg-surface-2/60 p-3 sm:flex-row sm:items-center sm:justify-between shadow-xs">
         <div className="flex items-center gap-2.5 min-w-0">
-          <div className="flex size-8 shrink-0 items-center justify-center rounded-[6px] border border-warning/30 bg-warning/10 text-warning">
+          <div className="flex size-8 shrink-0 items-center justify-center rounded-md border border-warning/30 bg-warning/10 text-warning">
             <span className="material-symbols-outlined text-[19px]">mop</span>
           </div>
           <div className="min-w-0 flex flex-col">
@@ -1106,7 +1135,7 @@ export default function ProxyPoolsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0 pt-2 sm:pt-0 border-t border-border/50 sm:border-t-0">
-          <div className="flex items-center gap-1.5 rounded-[6px] border border-border bg-surface px-2 py-1 text-xs">
+          <div className="flex items-center gap-1.5 rounded-md border border-border bg-surface px-2 py-1 text-xs">
             <label className="text-text-muted font-mono text-[11px]">Interval:</label>
             <select
               value={autoScanInterval}
@@ -1303,11 +1332,11 @@ export default function ProxyPoolsPage() {
             <textarea
               value={batchImportText}
               onChange={(e) => setBatchImportText(e.target.value)}
-              placeholder={"http://user:pass@127.0.0.1:7897\n127.0.0.1:7897:user:pass"}
+              placeholder={"user:pass@host:port\nhost:port:user:pass\nhttp://user:pass@127.0.0.1:7897\n127.0.0.1:7897"}
               className="w-full min-h-[180px] py-2 px-3 text-sm text-text-main bg-surface dark:bg-surface-2 border border-border rounded-md focus:ring-1 focus:ring-primary/30 focus:border-primary/50 focus:outline-none transition-all"
             />
             <p className="text-xs text-text-muted mt-1">
-              Supported formats: protocol://user:pass@host:port, host:port:user:pass
+              Supported formats: user:pass@host:port, host:port:user:pass, host:port, protocol://user:pass@host:port
             </p>
           </div>
 

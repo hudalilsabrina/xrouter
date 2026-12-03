@@ -78,7 +78,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, contextPruningEnabled, maxMessagesLimit, semanticCacheEnabled, semanticCacheTtlHours, semanticCacheMaxEntries, contextPruningLevel, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, kernelEnabled = false, kernelPrompt = "", pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, requestedModel, toolCallFallbackEnabled = true, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, contextPruningEnabled, maxMessagesLimit, semanticCacheEnabled, semanticCacheTtlHours, semanticCacheMaxEntries, contextPruningLevel, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, kernelEnabled = false, kernelPrompt = "", pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, requestedModel, toolCallFallbackEnabled = true, providerOverrides, signal: clientSignal = null }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   const overhead = new OverheadTracker();
@@ -110,7 +110,13 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     if (semanticCacheMaxEntries > 0) setSemanticCacheMaxEntries(semanticCacheMaxEntries);
   }
 
-  if (semanticCacheEnabled) {
+  // SemanticCache only stores OpenAI-format chat.completion responses.
+  // Never serve OpenAI JSON or OpenAI SSE to clients requesting other formats (Antigravity, Claude, Gemini)
+  // and never cache agent requests that have tools.
+  const hasTools = (body.tools && body.tools.length > 0) || (body.request?.tools && body.request.tools.length > 0);
+  const isCacheableFormat = sourceFormat === FORMATS.OPENAI || sourceFormat === FORMATS.OPENAI_RESPONSES;
+
+  if (semanticCacheEnabled && isCacheableFormat && !hasTools) {
     const cachedResponse = checkSemanticCache(body, `${provider}/${model}`);
     if (cachedResponse) {
       log?.info?.("CACHE", `⚡ Instant semantic cache hit for ${provider}/${model}`);
@@ -313,8 +319,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Request line: one correlated summary (fmt + thinking + counts + account)
   if (log?.line) {
     const clientModel = clientRawRequest?.body?.model || `${provider}/${model}`;
-    const msgN = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || body.messages?.length || body.input?.length || 0;
-    const toolN = translatedBody.tools?.length || body.tools?.length || 0;
+    const msgN = translatedBody.messages?.length || translatedBody.input?.length || translatedBody.contents?.length || translatedBody.request?.contents?.length || body.messages?.length || body.input?.length || body.request?.contents?.length || 0;
+    const toolN = translatedBody.tools?.length || translatedBody.request?.tools?.length || body.tools?.length || body.request?.tools?.length || 0;
     const fmtStr = passthrough ? `FMT: ${sourceFormat} (passthrough)` : `FMT: ${sourceFormat}→${targetFormat}`;
     const showThinking = provider !== "grok-cli" || supportsGrokCliReasoningEffort(model);
     const think = showThinking ? log.fmtThink?.(extractThinking(translatedBody)) : null;
@@ -467,6 +473,12 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   log?.debug?.("REQUEST", `${provider.toUpperCase()} | ${model} | ${msgCount} msgs`);
 
   const streamController = createStreamController({
+    // The client's HTTP signal is bridged into the controller, so
+    // streamController.signal (handed to every executor.execute below) aborts on
+    // a hang-up as well as on a stream cancel. Without it a non-streaming turn,
+    // or an executor pre-pulling before its Response exists, kept running to
+    // completion while holding the per-connection turn mutex.
+    signal: clientSignal,
     onDisconnect: (reason) => {
       trackPendingRequest(trackedModel, provider, connectionId, false);
       if (onDisconnect) onDisconnect(reason);
@@ -736,22 +748,18 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     }
   }
 
-  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, requestedModel, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, pluginResult, semanticCacheEnabled };
+  const sharedCtx = { provider, model, body, stream, translatedBody, finalBody, requestStartTime, connectionId, apiKey, requestedModel, clientRawRequest, onRequestSuccess, pxpipe: pxpipeSummary, reqTag, log, pluginResult, semanticCacheEnabled, sourceFormat };
   const appendLog = (extra) => appendRequestLog({ model: trackedModel, provider, connectionId, ...extra }).catch(() => { })
   const trackDone = () => trackPendingRequest(trackedModel, provider, connectionId, false);
 
   // If client requested stream, but provider returned a JSON body
-  if (clientRequestedStreaming && !isEventStreamResponse(providerResponse)) {
+  if (clientRequestedStreaming && !isEventStreamResponse(providerResponse, provider)) {
     const mismatchedBody = await readJsonBody(providerResponse);
     if (mismatchedBody === null) {
-      // Nothing readable came back and the client never asked for a stream, so it
-      // gets a clean gateway error instead of a response with no body to parse.
-      if (!clientRequestedStreaming) {
-        appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
-        streamController.handleComplete();
-        return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
-      }
-    } else if (clientRequestedStreaming && isChatCompletionBody(mismatchedBody)) {
+      appendLog({ status: `FAILED ${HTTP_STATUS.BAD_GATEWAY}` });
+      streamController.handleComplete();
+      return createErrorResult(HTTP_STATUS.BAD_GATEWAY, `Invalid JSON response from ${provider}`);
+    } else if (isChatCompletionBody(mismatchedBody)) {
       // Auto-parse text-based tool calls if present in the completion before replaying chunks
       if (Array.isArray(translatedBody?.tools) && translatedBody.tools.length > 0 && mismatchedBody.choices?.[0]) {
         const choice = mismatchedBody.choices[0];

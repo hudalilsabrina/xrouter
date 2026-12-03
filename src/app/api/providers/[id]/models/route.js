@@ -10,11 +10,13 @@ import { resolveKimchiModels } from "open-sse/services/kimchiModels.js";
 import { resolveQoderModels } from "open-sse/services/qoderModels.js";
 import { resolveGrokCliModels } from "open-sse/services/grokCliModels.js";
 import { resolveConnectionProxyConfig } from "@/lib/network/connectionProxy";
+import { fetchCompatibleProviderModels } from "@/lib/compatibleProviderModels.js";
 import { resolveCursorModels } from "open-sse/services/cursorModels.js";
 import { resolveZedModels } from "open-sse/shared/zedAuth.js";
 import { resolveClineModels, resolveClinepassModels } from "open-sse/services/clinepassModels.js";
 import { NOUS_MODELS_URL, normalizeNousModels } from "open-sse/services/nous.js";
 import codexProvider from "open-sse/providers/registry/codex.js";
+import { ANTIGRAVITY_IDE_USER_AGENT, ANTIGRAVITY_IDE_VERSION } from "open-sse/providers/shared.js";
 
 const GEMINI_CLI_MODELS_URL = "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
 
@@ -218,13 +220,33 @@ const PROVIDER_MODELS_CONFIG = {
     })
   },
   antigravity: {
-    url: "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:models",
+    // Live per-account catalog. fetchAvailableModels returns an object map
+    // { models: { "<id>": { displayName, maxTokens, ... } } }. Requires the
+    // Hub client fingerprint headers, otherwise Google returns 403. The
+    // static registry list advertises families a given account may not have
+    // (Argon/Carbon arrive as "<id>-disabled"), and picking one fails with
+    // 404 "Requested entity was not found."
+    url: "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": ANTIGRAVITY_IDE_USER_AGENT,
+      "X-Client-Name": "antigravity",
+      "X-Client-Version": ANTIGRAVITY_IDE_VERSION,
+    },
     authHeader: "Authorization",
     authPrefix: "Bearer ",
     body: {},
-    parseResponse: (data) => data.models || []
+    parseResponse: (data) => Object.entries(data?.models || {})
+      .filter(([id, info]) => !info?.isInternal && !id.includes("-disabled") && !id.startsWith("tab_"))
+      .map(([id, info]) => ({
+        id,
+        name: info?.displayName || id,
+        contextLength: info?.maxTokens,
+        maxOutputTokens: info?.maxOutputTokens,
+        isVL: !!info?.supportsImages,
+        isReasoning: !!info?.supportsThinking,
+      }))
   },
   github: {
     url: "https://api.githubcopilot.com/models",
@@ -362,6 +384,11 @@ const PROVIDER_MODELS_CONFIG = {
   ovh: {
     customResolver: async () => ({
       models: getStaticProviderModels("ovh"),
+    }),
+  },
+  venice: {
+    customResolver: async () => ({
+      models: getStaticProviderModels("venice"),
     }),
   },
   zed: {
@@ -557,150 +584,35 @@ export async function GET(request, { params }) {
       return NextResponse.json({ error: "Connection not found" }, { status: 404 });
     }
 
-    if (isOpenAICompatibleProvider(connection.provider) || connection.provider.startsWith("opencode")) {
-      let baseUrl = connection.providerSpecificData?.baseUrl;
-      if (!baseUrl) {
-        const node = await getProviderNodeById(connection.provider);
-        baseUrl = node?.baseUrl;
-      }
-      if (!baseUrl && connection.provider.startsWith("opencode")) {
-        baseUrl = "https://opencode.ai/inference/v1";
-      }
-      if (baseUrl && baseUrl.includes("opencode.ai")) {
-        baseUrl = baseUrl.replace(/\/zen\/v1\/?$/, "/inference/v1").replace(/\/zen\/?$/, "/inference/v1");
-      }
-      if (baseUrl && baseUrl.endsWith("/chat/completions")) {
-        baseUrl = baseUrl.slice(0, -17);
-      }
-      if (baseUrl && baseUrl.endsWith("/chat")) {
-        baseUrl = baseUrl.slice(0, -5);
-      }
-      if (!baseUrl) {
-        return NextResponse.json({ error: "No base URL configured for OpenAI compatible provider" }, { status: 400 });
-      }
-      let url = `${baseUrl.replace(/\/$/, "")}/models`;
-      const isOpencode = connection.provider.startsWith("opencode") || url.includes("opencode.ai");
-      const headers = {
-        "Content-Type": "application/json",
-        ...(connection.apiKey ? { "Authorization": `Bearer ${connection.apiKey}` } : {}),
-        ...(isOpencode ? { "x-opencode-client": "cli", "User-Agent": "opencode/latest/2.0.29/cli" } : {})
-      };
-
-      // Support proxy for custom provider if configured
-      const proxy = await resolveConnectionProxyConfig(connection.providerSpecificData || {});
-      const { proxyAwareFetch } = await import("open-sse/utils/proxyFetch.js");
-      let response = await proxyAwareFetch(url, {
-        method: "GET",
-        headers,
-        signal: AbortSignal.timeout(10000),
-      }, {
-        connectionProxyEnabled: proxy.connectionProxyEnabled === true,
-        connectionProxyUrl: proxy.connectionProxyUrl || "",
-        connectionNoProxy: proxy.connectionNoProxy || "",
-        vercelRelayUrl: proxy.vercelRelayUrl || "",
-        strictProxy: proxy.strictProxy === true,
-      });
-
-      // If /models fails with 404/401 and baseUrl has /v1, try root /models or vice versa
-      if (!response.ok && (response.status === 404 || response.status === 401)) {
-        const altUrl = baseUrl.endsWith("/v1") 
-          ? `${baseUrl.slice(0, -3).replace(/\/$/, "")}/models`
-          : `${baseUrl.replace(/\/$/, "")}/v1/models`;
-        try {
-          const altResp = await proxyAwareFetch(altUrl, { method: "GET", headers, signal: AbortSignal.timeout(6000) });
-          if (altResp.ok) {
-            response = altResp;
-            url = altUrl;
-          }
-        } catch {}
-      }
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.log(`Error fetching models from ${connection.provider}:`, errorText);
-        return NextResponse.json(
-          { error: `Failed to fetch models: ${response.status} ${response.statusText}` },
-          { status: response.status }
-        );
-      }
-
-      let rawText = await response.text();
-      let data = {};
-      try {
-        data = JSON.parse(rawText);
-      } catch {
-        return NextResponse.json(
-          { error: `Upstream returned HTML/non-JSON response. Check your Base URL (e.g. use https://x.anubareng.web.id/v1 without extra path).` },
-          { status: 502 }
-        );
-      }
-      let models = data.data || data.models || [];
-
-      // If /models returned empty array or non-array, try fallback to alternative path
-      if (!Array.isArray(models) || models.length === 0) {
-        const altUrl = baseUrl.endsWith("/v1") 
-          ? `${baseUrl.slice(0, -3).replace(/\/$/, "")}/models`
-          : `${baseUrl.replace(/\/$/, "")}/v1/models`;
-        if (altUrl !== url) {
-          try {
-            const altResp = await proxyAwareFetch(altUrl, { method: "GET", headers, signal: AbortSignal.timeout(6000) });
-            if (altResp.ok) {
-              const altJson = await altResp.json().catch(() => null);
-              const altModels = altJson?.data || altJson?.models || [];
-              if (Array.isArray(altModels) && altModels.length > 0) {
-                models = altModels;
-              }
-            }
-          } catch {}
-        }
+    if (isOpenAICompatibleProvider(connection.provider)) {
+      const node = connection.providerSpecificData?.baseUrl
+        ? null
+        : await getProviderNodeById(connection.provider);
+      const result = await fetchCompatibleProviderModels(connection, node);
+      if (result.error) {
+        return NextResponse.json({ error: result.error }, { status: result.status || 500 });
       }
 
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
-        models
+        models: result.models,
       });
     }
 
     if (isAnthropicCompatibleProvider(connection.provider)) {
-      let baseUrl = connection.providerSpecificData?.baseUrl;
-      if (!baseUrl) {
-        return NextResponse.json({ error: "No base URL configured for Anthropic compatible provider" }, { status: 400 });
+      const node = connection.providerSpecificData?.baseUrl
+        ? null
+        : await getProviderNodeById(connection.provider);
+      const result = await fetchCompatibleProviderModels(connection, node);
+      if (result.error) {
+        return NextResponse.json({ error: result.error }, { status: result.status || 500 });
       }
-
-      baseUrl = baseUrl.replace(/\/$/, "");
-      if (baseUrl.endsWith("/messages")) {
-        baseUrl = baseUrl.slice(0, -9);
-      }
-
-      const url = `${baseUrl}/models`;
-      const response = await fetch(url, {
-        method: "GET",
-        headers: {
-          "Content-Type": "application/json",
-          "x-api-key": connection.apiKey,
-          "anthropic-version": "2023-06-01",
-          "Authorization": `Bearer ${connection.apiKey}`
-        },
-        signal: AbortSignal.timeout(10000),
-      });
-
-      if (!response.ok) {
-        const errorText = await response.text();
-        console.log(`Error fetching models from ${connection.provider}:`, errorText);
-        return NextResponse.json(
-          { error: `Failed to fetch models: ${response.status}` },
-          { status: response.status }
-        );
-      }
-
-      const data = await response.json();
-      const models = data.data || data.models || [];
 
       return NextResponse.json({
         provider: connection.provider,
         connectionId: connection.id,
-        models
+        models: result.models,
       });
     }
 

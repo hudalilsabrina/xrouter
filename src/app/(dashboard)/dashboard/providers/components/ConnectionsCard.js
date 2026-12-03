@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useCallback, useRef } from "react";
 import { getStatusVariant as getConnectionStatusVariant } from "@/shared/utils/connectionStatus";
+import { resolveProviderId } from "@/shared/constants/providers";
 import PropTypes from "prop-types";
 import { Card, Badge, Button, Modal, Select, Toggle, EditConnectionModal, ConfirmModal } from "@/shared/components";
 
@@ -296,6 +297,9 @@ AddApiKeyModal.propTypes = {
 // ── ConnectionsCard ────────────────────────────────────────────
 // Self-contained card: fetches, displays and manages all connections for a provider.
 export default function ConnectionsCard({ providerId, isOAuth }) {
+  // FreePI pins a conversation to one account upstream, so rotation is not offered and
+  // "fill first" would not be honoured either — the selector shows the one usable option.
+  const isFreePiStrategy = resolveProviderId(providerId) === "freepi";
   const [connections, setConnections] = useState([]);
   const [proxyPools, setProxyPools] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -404,17 +408,28 @@ export default function ConnectionsCard({ providerId, isOAuth }) {
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between mb-4">
           <h2 className="text-lg font-semibold">Connections</h2>
           <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-text-muted font-medium">Round Robin</span>
-            <Toggle
-              checked={providerStrategy === "round-robin"}
-              onChange={(enabled) => {
-                const strategy = enabled ? "round-robin" : null;
+            <span className="text-xs text-text-muted font-medium">Strategy</span>
+            <select
+              value={
+                isFreePiStrategy
+                  ? providerStrategy === "round-robin"
+                    ? "least-loaded"
+                    : providerStrategy || "least-loaded"
+                  : providerStrategy || "fill-first"
+              }
+              onChange={(e) => {
+                const value = e.target.value;
+                const strategy = value === "fill-first" ? null : value;
                 setProviderStrategy(strategy);
-                if (enabled && !providerStickyLimit) setProviderStickyLimit("1");
-                saveStrategy(strategy, enabled ? (providerStickyLimit || "1") : providerStickyLimit);
+                saveStrategy(strategy, providerStickyLimit || "1");
               }}
-            />
-            {providerStrategy === "round-robin" && (
+              className="px-2 py-1 text-xs border border-border rounded-md bg-background focus:outline-none focus:border-primary"
+            >
+              {!isFreePiStrategy && <option value="fill-first">Fill first</option>}
+              {!isFreePiStrategy && <option value="round-robin">Round robin</option>}
+              <option value="least-loaded">Slot-aware (least loaded)</option>
+            </select>
+            {!isFreePiStrategy && providerStrategy === "round-robin" && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-text-muted">Sticky:</span>
                 <input

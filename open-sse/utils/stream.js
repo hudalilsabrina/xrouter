@@ -123,6 +123,7 @@ export function createSSEStream(options = {}) {
   let totalContentLength = 0;
   let accumulatedContent = "";
   let accumulatedThinking = "";
+  let hasToolCalls = false;
   let ttftAt = null;
   let sseLineCount = 0;
   let sseEmittedCount = 0;
@@ -158,7 +159,8 @@ export function createSSEStream(options = {}) {
     if (onStreamComplete) {
       onStreamComplete({
         content: accumulatedContent,
-        thinking: accumulatedThinking
+        thinking: accumulatedThinking,
+        hasToolCalls
       }, finalUsage, ttftAt);
     }
   };
@@ -194,6 +196,7 @@ export function createSSEStream(options = {}) {
           let injectedUsage = false;
           let responsesTerminal = false;
           const payload = framePayload(trimmed);
+          if (payload === SSE_DONE_DATA) streamDoneSent = true;
 
           if (payload !== null && payload !== SSE_DONE_DATA) {
             try {
@@ -272,6 +275,7 @@ export function createSSEStream(options = {}) {
               const delta = parsed.choices?.[0]?.delta;
               const content = delta?.content;
               const reasoning = delta?.reasoning_content || delta?.thought || delta?.reasoning;
+              const toolCalls = delta?.tool_calls;
               if (content && typeof content === "string") {
                 totalContentLength += content.length;
                 accumulatedContent += content;
@@ -280,10 +284,37 @@ export function createSSEStream(options = {}) {
                 totalContentLength += reasoning.length;
                 accumulatedThinking += reasoning;
               }
+              if (toolCalls && Array.isArray(toolCalls) && toolCalls.length > 0) {
+                hasToolCalls = true;
+                totalContentLength += JSON.stringify(toolCalls).length;
+              }
+
+              // Also accumulate content and usage for Gemini / Antigravity passthrough chunks
+              const agCandidate = parsed.response?.candidates?.[0] || parsed.candidates?.[0];
+              if (agCandidate?.content?.parts) {
+                for (const part of agCandidate.content.parts) {
+                  if (part.text && typeof part.text === "string") {
+                    totalContentLength += part.text.length;
+                    accumulatedContent += part.text;
+                  }
+                  if (part.thought && typeof part.text === "string") {
+                    accumulatedThinking += part.text;
+                  }
+                }
+              }
 
               const extracted = extractUsage(parsed);
               if (extracted) {
                 usage = mergeUsage(usage, extracted);
+              } else {
+                const agUsage = parsed.usageMetadata || parsed.response?.usageMetadata;
+                if (agUsage) {
+                  usage = mergeUsage(usage, {
+                    prompt_tokens: agUsage.promptTokenCount || 0,
+                    completion_tokens: agUsage.candidatesTokenCount || 0,
+                    total_tokens: agUsage.totalTokenCount || 0,
+                  });
+                }
               }
 
               responsesTerminal = isOpenAIResponsesTerminalEvent(currentOpenAIResponsesEvent, parsed);

@@ -6,11 +6,14 @@ import { isOpenAICompatibleProvider, isAnthropicCompatibleProvider } from "@/sha
 import { getDefaultModel } from "open-sse/config/providerModels.js";
 import { resolveOllamaLocalHost, PROVIDERS } from "open-sse/config/providers.js";
 import {
+  NOUS_VALIDATION_MODEL,
   createNousApiKeyProbe,
   getNousApiKeyValidationError,
   isNousApiKeyAccepted,
 } from "open-sse/services/nous.js";
+import { refreshNousToken } from "open-sse/services/tokenRefresh.js";
 import { CODEX_CLI_VERSION } from "open-sse/config/appConstants.js";
+import { buildKiroIdentityHeaders } from "open-sse/shared/kiroIdentity.js";
 import {
   refreshProviderCredentials,
   shouldRefreshCredentials,
@@ -25,6 +28,49 @@ import {
   KIMCHI_CONFIG,
 } from "@/lib/oauth/constants/oauth";
 import { buildClineHeaders } from "@/shared/utils/clineAuth";
+
+/**
+ * FreePI health probe.
+ * /me and /me/stats reject CLI tokens with 401 "invalid or expired token" even
+ * while /v1/chat/completions serves traffic, so any GET-based check reports a
+ * healthy account as dead. The only honest signal is one token of real output.
+ */
+async function probeFreePi(connection, effectiveProxy = null) {
+  const token = connection?.accessToken || connection?.apiKey;
+  if (!token) return { valid: false, error: "Missing FreePI token", refreshed: false };
+  try {
+    const res = await fetchWithConnectionProxy(
+      "https://api.freepi.ai/v1/chat/completions",
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "x-client-version": process.env.FREEPI_CLI_VERSION || "0.6.28",
+          "x-session-id": crypto.randomUUID(),
+        },
+        body: JSON.stringify({
+          model: "particle",
+          messages: [{ role: "user", content: "ping" }],
+          max_tokens: 1,
+          stream: false,
+        }),
+      },
+      effectiveProxy,
+    );
+    if (res.ok) return { valid: true, error: null, refreshed: false };
+    const text = await res.text().catch(() => "");
+    return {
+      valid: false,
+      refreshed: false,
+      error: text.includes("invalid or expired token")
+        ? "FreePI token expired — sign in again"
+        : `FreePI responded ${res.status}`,
+    };
+  } catch (err) {
+    return { valid: false, refreshed: false, error: `FreePI probe failed: ${err.message}` };
+  }
+}
 
 // OAuth provider test endpoints
 const OAUTH_TEST_CONFIG = {
@@ -78,6 +124,59 @@ const OAUTH_TEST_CONFIG = {
     noAuth: true,
   },
   kiro: { checkExpiry: true, refreshable: true },
+  "aws-quick": {
+    // Probe Quick's data plane (entitlements qbs-event): validates the id_token,
+    // the tenant and the account in one call without spending agent-hours.
+    // Uses the shared proxy-aware helper (tenantUrl, else wsHost fallback) so a
+    // connection's proxy and relay settings apply here too.
+    // Refresh is handled here (AWS rotates the refresh token every refresh);
+    // testSingleConnection persists newTokens.
+    checkExpiry: false,
+    refreshable: false,
+    customTest: async (connection, effectiveProxy) => {
+      const psd = connection.providerSpecificData || {};
+      // wsHost is a valid base too (the helper derives https://<wsHost>).
+      if (!psd.tenantUrl && !psd.wsHost) {
+        return { valid: false, error: "Missing Quick tenant/account metadata" };
+      }
+      const { probeAwsQuickEntitlementsResponse } = await import("open-sse/services/usage/aws-quick.js");
+      const probe = (token) => probeAwsQuickEntitlementsResponse(token, psd, effectiveProxy, {
+        signal: AbortSignal.timeout(15000),
+      });
+      let res = await probe(connection.accessToken).catch(() => null);
+      let refreshed = false;
+      let newTokens = null;
+      if ((!res || res.status === 401 || res.status === 403) && connection.refreshToken) {
+        try {
+          const { refreshAwsQuickToken } = await import("open-sse/services/tokenRefresh/aws-quick.js");
+          const merged = await refreshAwsQuickToken(connection.refreshToken, psd, console);
+          if (merged?.accessToken) {
+            refreshed = true;
+            newTokens = {
+              accessToken: merged.accessToken,
+              idToken: merged.idToken,
+              refreshToken: merged.refreshToken || connection.refreshToken,
+              expiresIn: merged.expiresIn,
+            };
+            res = await probe(newTokens.accessToken).catch(() => null);
+          }
+        } catch { /* fall through to the original response's classification */ }
+      }
+      if (res && res.ok) return { valid: true, error: null, refreshed, newTokens };
+      if (res && (res.status === 401 || res.status === 403)) {
+        return { valid: false, error: "Token invalid or revoked", refreshed, newTokens };
+      }
+      // Throttling / upstream outage / timeout says nothing about the
+      // credentials: soft success keeps the connection active with a warning.
+      if (res && (res.status === 408 || res.status === 429 || res.status >= 500)) {
+        return { valid: true, warning: `Quick API returned ${res.status} — quota unknown`, refreshed, newTokens };
+      }
+      if (!res) {
+        return { valid: true, warning: "Quick API probe failed or timed out — quota unknown", refreshed, newTokens };
+      }
+      return { valid: false, error: `Quick API returned ${res.status}`, refreshed, newTokens };
+    },
+  },
   qoder: {
     // Test by hitting Qoder's userinfo endpoint with the device token.
     // refreshable: false because the device-flow refresh endpoint returns
@@ -125,6 +224,68 @@ const OAUTH_TEST_CONFIG = {
       "User-Agent": "kimchi/0.1.40",
     },
     refreshable: false,
+  },
+  jetbrains: {
+    checkExpiry: false,
+    refreshable: true,
+    customTest: async (connection, effectiveProxy) => {
+      try {
+        const token = connection.providerSpecificData?.grazieJwt || connection.accessToken;
+        if (!token) return { valid: false, error: "Missing JetBrains Grazie JWT token", refreshed: false };
+
+        const testRes = await fetchWithConnectionProxy(
+          "https://api.jetbrains.ai/user/v5/llm/openai/v1/chat/completions",
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "Grazie-Agent": JSON.stringify({ name: "Pulse", version: "1" }),
+              "X-Forced-License-Free": "2",
+              "X-Accept-EAP-License": "false",
+              "X-Accept-Release-License": "false",
+              "Grazie-Authenticate-JWT": token,
+            },
+            body: JSON.stringify({
+              model: "gpt-6-luna",
+              messages: [{ role: "user", content: "ping" }],
+              max_completion_tokens: 1,
+              stream: false,
+            }),
+          },
+          effectiveProxy,
+        );
+
+        if (testRes && (testRes.ok || testRes.status === 200 || testRes.status === 400 || testRes.status === 429)) {
+          return { valid: true, error: null, refreshed: false, newTokens: null };
+        }
+
+        if (testRes && testRes.status === 401 && connection.refreshToken) {
+          const { refreshJetBrainsToken } = await import("open-sse/services/tokenRefresh/providers.js");
+          const refreshed = await refreshJetBrainsToken(connection, console);
+          if (refreshed?.accessToken) {
+            return {
+              valid: true,
+              error: null,
+              refreshed: true,
+              newTokens: {
+                accessToken: refreshed.accessToken,
+                refreshToken: refreshed.refreshToken,
+                expiresIn: refreshed.expiresIn,
+                providerSpecificData: {
+                  ...connection.providerSpecificData,
+                  ...(refreshed.providerSpecificData || {}),
+                },
+              },
+            };
+          }
+        }
+
+        const errText = testRes ? await testRes.text().catch(() => "") : "";
+        return { valid: false, error: `JetBrains returned ${testRes?.status}: ${errText}`.slice(0, 150), refreshed: false };
+      } catch (err) {
+        return { valid: false, error: err?.message || "JetBrains connection test error", refreshed: false };
+      }
+    },
   },
   // Grok CLI / Grok Build — probe /v1/user (no inference quota). Headers mirror official CLI.
   "grok-cli": {
@@ -206,6 +367,108 @@ const OAUTH_TEST_CONFIG = {
       } catch (err) {
         return { valid: false, error: err?.message || "GLM test error", refreshed: false };
       }
+    },
+  },
+  freepi: {
+    // /me/stats answers 401 "invalid or expired token" for CLI tokens even while
+    // chat completions work (verified against the live account), so a GET probe
+    // marked every healthy FreePI account as expired. Probe the real endpoint.
+    checkExpiry: false,
+    refreshable: false,
+    customTest: (connection, effectiveProxy) => probeFreePi(connection, effectiveProxy),
+  },
+  nous: {
+    refreshable: true,
+    customTest: async (connection, effectiveProxy) => {
+      let token = connection.apiKey || connection.accessToken;
+      let refreshed = false;
+      let newTokens = null;
+
+      const tokenExpired = isTokenExpired(connection);
+      if (tokenExpired && connection.refreshToken) {
+        const tokens = await refreshOAuthToken(connection);
+        if (tokens) {
+          token = tokens.apiKey || tokens.accessToken;
+          refreshed = true;
+          newTokens = tokens;
+        } else {
+          return { valid: false, error: "Token expired and refresh failed", refreshed: false };
+        }
+      }
+
+      if (!token) {
+        return { valid: false, error: "No access token or credentials found", refreshed: false };
+      }
+
+      const candidateModels = [
+        NOUS_VALIDATION_MODEL,
+        "stepfun/step-3.7-flash:free",
+        "tencent/hy4-flash:free",
+        "qwen/qwen4-max:free",
+        "meituan/longcat-2.5:free",
+      ];
+
+      let res = null;
+      for (const candidate of candidateModels) {
+        const probe = createNousApiKeyProbe(token, candidate);
+        try {
+          res = await fetchWithConnectionProxy(
+            probe.url,
+            {
+              ...probe.options,
+              signal: AbortSignal.timeout(10000),
+            },
+            effectiveProxy
+          );
+          if (res && res.status === 404) {
+            continue;
+          }
+          break;
+        } catch (err) {
+          return { valid: false, error: err.message || "Connection failed", refreshed, newTokens };
+        }
+      }
+
+      if (res && (res.status === 401 || res.status === 403) && !refreshed && connection.refreshToken) {
+        const tokens = await refreshOAuthToken(connection);
+        if (tokens?.accessToken || tokens?.apiKey) {
+          const freshToken = tokens.apiKey || tokens.accessToken;
+          for (const candidate of candidateModels) {
+            const retryProbe = createNousApiKeyProbe(freshToken, candidate);
+            try {
+              const retryRes = await fetchWithConnectionProxy(
+                retryProbe.url,
+                {
+                  ...retryProbe.options,
+                  signal: AbortSignal.timeout(10000),
+                },
+                effectiveProxy
+              );
+              if (retryRes && retryRes.status === 404) {
+                continue;
+              }
+              const valid = isNousApiKeyAccepted(retryRes.status);
+              return {
+                valid,
+                error: valid ? null : getNousApiKeyValidationError(retryRes.status),
+                refreshed: true,
+                newTokens: tokens,
+              };
+            } catch (retryErr) {
+              return { valid: false, error: retryErr.message || "Retry connection failed", refreshed: true, newTokens: tokens };
+            }
+          }
+        }
+        return { valid: false, error: "Token invalid or revoked", refreshed: false };
+      }
+
+      const valid = res ? isNousApiKeyAccepted(res.status) : false;
+      return {
+        valid,
+        error: valid ? null : getNousApiKeyValidationError(res?.status || 500),
+        refreshed,
+        newTokens,
+      };
     },
   },
 };
@@ -325,6 +588,21 @@ async function refreshOAuthToken(connection) {
       return await refreshProviderCredentials(provider, connection, console);
     }
 
+    if (provider === "nous") {
+      const refreshed = await refreshNousToken(refreshToken, console);
+      if (!refreshed) return null;
+      return {
+        accessToken: refreshed.accessToken,
+        expiresIn: refreshed.expiresIn || 3600,
+        refreshToken: refreshed.refreshToken || refreshToken,
+        apiKey: refreshed.apiKey || refreshed.accessToken,
+        providerSpecificData: {
+          ...(connection.providerSpecificData || {}),
+          ...(refreshed.providerSpecificData || {}),
+        },
+      };
+    }
+
     if (provider === "claude") {
       const response = await fetch(CLAUDE_CONFIG.tokenUrl, {
         method: "POST",
@@ -358,7 +636,7 @@ async function refreshOAuthToken(connection) {
       }
       const response = await fetch(KIRO_CONFIG.socialRefreshUrl, {
         method: "POST",
-        headers: { "Content-Type": "application/json", "User-Agent": "kiro-cli/1.0.0" },
+        headers: { "Content-Type": "application/json", ...buildKiroIdentityHeaders({ refreshToken }) },
         body: JSON.stringify({ refreshToken }),
       });
       if (!response.ok) return null;
@@ -906,6 +1184,12 @@ async function testApiKeyConnection(connection, effectiveProxy = null) {
         }, effectiveProxy);
         return { valid: res.ok, error: res.ok ? null : "Invalid API key" };
       }
+      case "freepi": {
+        // apiKey-mode connections land here (OAuth ones go through customTest);
+        // same reason: a GET probe on /me/stats lies about healthy tokens.
+        const checked = await probeFreePi(connection, effectiveProxy);
+        return { valid: checked.valid, error: checked.error };
+      }
       case "blackbox": {
         const baseUrl = PROVIDERS["blackbox"]?.baseUrl?.replace(/\/chat\/completions$/, "") || "https://api.blackbox.ai/v1";
         const res = await fetchWithConnectionProxy(`${baseUrl}/models`, {
@@ -1133,6 +1417,7 @@ export async function testSingleConnection(id) {
 
   if (result.refreshed && result.newTokens) {
     if (result.newTokens.accessToken) updateData.accessToken = result.newTokens.accessToken;
+    if (result.newTokens.apiKey) updateData.apiKey = result.newTokens.apiKey;
     if (result.newTokens.refreshToken) updateData.refreshToken = result.newTokens.refreshToken;
     if (result.newTokens.idToken) updateData.idToken = result.newTokens.idToken;
     if (result.newTokens.lastRefreshAt) updateData.lastRefreshAt = result.newTokens.lastRefreshAt;

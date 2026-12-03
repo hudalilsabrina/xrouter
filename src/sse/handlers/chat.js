@@ -11,6 +11,7 @@ import {
 } from "../services/auth.js";
 import { parseJsonBody } from "@/shared/utils/parseJsonBody.js";
 import { handleAntigravityQuotaError, clearAntigravityStrikes } from "../services/antigravityQuota.js";
+import { cooldownRegistry } from "../services/cooldownRegistry.js";
 import { getSettings } from "@/lib/localDb";
 import { getClientIp } from "@/lib/auth/loginLimiter";
 import { getModelInfo, getComboModels, parseModel } from "../services/model.js";
@@ -26,7 +27,7 @@ import { augmentModelsWithCapacityAdapter, withCapacityAdapterStripping, getActi
 import { handleBypassRequest } from "open-sse/utils/bypassHandler.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
-import { deriveConversationKey, clearAffinity } from "../services/conversationAffinity.js";
+import { deriveConversationKey, clearAffinity, setAffinityConnection } from "../services/conversationAffinity.js";
 import { recordCircuitSuccess } from "../services/circuitBreaker.js";
 import * as log from "../utils/logger.js";
 import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
@@ -41,7 +42,7 @@ import { resolveTokenmaxxingOrder } from "../services/tokenmaxxing.js";
  * Supports: OpenAI, Claude, Gemini, OpenAI Responses API formats
  * Format detection and translation handled by translator
  */
-export async function handleChat(request, clientRawRequest = null) {
+export async function handleChat(request, clientRawRequest = null, options = {}) {
   let body;
   try {
     body = await parseJsonBody(request);
@@ -96,9 +97,11 @@ export async function handleChat(request, clientRawRequest = null) {
     return errorResponse(HTTP_STATUS.BAD_REQUEST, "Missing model");
   }
 
-  // Enforce API key if provided or if required by settings
+  // Enforce API key if provided or if required by settings. The dashboard chat
+  // console is signed in with a session and never holds a key: treating it as a
+  // remote client would force the administrator to mint one just to try a model.
   const settings = await getSettings();
-  if (settings.requireApiKey && !apiKey) {
+  if (settings.requireApiKey && !apiKey && !options.dashboardSession) {
     if (shouldLogAuthFailure("chat", getClientIp(request), null)) {
       log.warn("AUTH", "Missing API key (requireApiKey=true)");
     }
@@ -460,11 +463,17 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
   let lastError = null;
   let lastStatus = null;
   let lastHeaders = null;
+  // Set when the upstream told us the conversation belongs to another account. The
+  // account that finally answers is the real owner, so it must become the pin —
+  // otherwise the next turn picks by queue depth, lands on a stranger and 403s again.
+  let healedPin = false;
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, {
       requestedModel: requestedModel || model,
       conversationKey,
+      body,
+      apiKey,
     });
 
     // All accounts unavailable
@@ -487,7 +496,9 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
 
     // Ensure real project ID is available for providers that need it (P0 fix: cold miss)
-    if ((provider === "antigravity" || provider === "gemini-cli") && !refreshedCredentials.projectId) {
+    const isLegacyFakePid = typeof refreshedCredentials.projectId === "string" &&
+      /^(useful|bright|swift|calm|bold)-(fuze|wave|spark|flow|core)-[a-f0-9]+$/i.test(refreshedCredentials.projectId);
+    if ((provider === "antigravity" || provider === "gemini-cli") && (!refreshedCredentials.projectId || isLegacyFakePid)) {
       const pid = await getProjectIdForConnection(credentials.connectionId, refreshedCredentials.accessToken, provider);
       if (pid) {
         refreshedCredentials.projectId = pid;
@@ -540,6 +551,10 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       credentials: refreshedCredentials,
       log,
       clientRawRequest,
+      // Client hang-up must abort the upstream turn (non-streaming too, where
+      // there is no stream to cancel). `request` is null on the worker/internal
+      // path, which simply has no client signal to bridge.
+      signal: request?.signal,
       connectionId: credentials.connectionId,
       userAgent,
       apiKey,
@@ -589,11 +604,19 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
         clearAntigravityStrikes(credentials.connectionId, model);
         if (credentials?.connectionId) {
           recordCircuitSuccess(credentials.connectionId);
+          cooldownRegistry.clear(credentials.connectionId);
+          if (model) cooldownRegistry.clear(`${credentials.connectionId}|${model}`);
         }
       }
     });
 
-    if (result.success) return result.response;
+    if (result.success) {
+      if (healedPin && conversationKey) {
+        setAffinityConnection(provider, conversationKey, credentials.connectionId);
+        log.info("FREEPI", `Conversation owner found → pinned to ${credentials.connectionName || credentials.connectionId?.slice(0, 8)}`);
+      }
+      return result.response;
+    }
 
     // Antigravity 409/429: refresh live quota to get exact resetAt before locking
     let quotaResetMs = null;
@@ -613,6 +636,22 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       : (await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, resetsAtMs)).shouldFallback;
 
     if (shouldFallback) {
+      // FreePI pins a conversation to the account that started it, so rotating mid-thread
+      // normally breaks the next turn. The exception is the pin mismatch itself: the
+      // upstream said this account does not own the conversation, which means the
+      // current account is the wrong one and moving on is the only way to heal it.
+      const isFreepi = provider === "freepi" || provider === "fp";
+      const pinMismatch = isFreepi && typeof result.error === "string"
+        && result.error.includes("belongs to another free-pi account");
+      if (pinMismatch) {
+        healedPin = true;
+        log.warn("FREEPI", `Conversation is pinned to another account → trying the next one (not ${credentials.connectionName || credentials.connectionId?.slice(0, 8)})`);
+      }
+      if (isFreepi && conversationKey && !pinMismatch) {
+        log.warn("FREEPI", `Prevented account rotation mid-conversation for ${credentials.connectionName || credentials.connectionId?.slice(0, 8)}`);
+        return result.response;
+      }
+
       log.warn("FALLBACK", `⇄ ACC:${credentials.connectionName} UNAVAILABLE (${result.status}) → NEXT ACCOUNT`);
       excludeConnectionIds.add(credentials.connectionId);
       if (conversationKey) clearAffinity(provider, conversationKey);

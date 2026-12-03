@@ -45,6 +45,10 @@ export default function ProviderDetailPage() {
   const params = useParams();
   const router = useRouter();
   const providerId = params.id;
+  // FreePI pins every conversation to the account that started it; rotating accounts
+  // makes the next turn fail with "This conversation belongs to another free-pi
+  // account". So round-robin is not offered for this provider at all.
+  const isFreePiStrategyPage = resolveProviderId(providerId) === "freepi";
   const { getCaps } = useModelCaps();
   const [connections, setConnections] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -179,7 +183,7 @@ export default function ProviderDetailPage() {
   const supportsApiKeyAuth = !!APIKEY_PROVIDERS[providerId] || authModes.includes("apikey") || providerInfo?.authType === "apikey";
   const isFreeNoAuth = !!(FREE_PROVIDERS[providerId]?.noAuth || AI_PROVIDERS[providerId]?.noAuth);
   const staticModels = getModelsByProviderId(providerId);
-  const models = (providerId === "cursor" || providerId === "zed") && liveModels.length > 0
+  const models = (providerId === "cursor" || providerId === "zed" || providerId === "antigravity") && liveModels.length > 0
     ? liveModels
     : staticModels;
   const providerAlias = getProviderAlias(providerId);
@@ -406,9 +410,12 @@ export default function ProviderDetailPage() {
         setProviderNode(data.node);
         await fetchConnections();
         setShowEditNodeModal(false);
+        return { ok: true };
       }
+      return { error: data.error || "Failed to update provider node." };
     } catch (error) {
       console.log("Error updating provider node:", error);
+      return { error: "Unable to update the provider node. Please try again." };
     }
   };
 
@@ -523,12 +530,14 @@ export default function ProviderDetailPage() {
     fetchDisabledModels();
   }, [fetchConnections, fetchAliases, fetchCustomModels, fetchDisabledModels]);
 
-  // Live per-connection catalogs (cursor, zed): the static registry carries
-  // no usable list, so resolve from the active connection. Fires only when
-  // the provider id or connection list changes - no polling, no loop.
+
+  // Live per-connection catalogs (cursor, zed, antigravity): the static
+  // registry carries no usable list (or one the account may not serve), so
+  // resolve from the active connection. Fires only when the provider id or
+  // connection list changes - no polling, no loop.
   // Cursor path is statement-identical to before; zed adds error surfacing.
   useEffect(() => {
-    const isLiveCatalog = providerId === "cursor" || providerId === "zed";
+    const isLiveCatalog = providerId === "cursor" || providerId === "zed" || providerId === "antigravity";
     if (!isLiveCatalog) {
       setLiveModels([]);
       return;
@@ -1262,31 +1271,37 @@ export default function ProviderDetailPage() {
     return (
       <div className="flex flex-wrap gap-3">
         {/* Custom models first */}
-        {customModelRows.map((model) => (
-          <ModelRow
-            key={`${model.source}-${model.fullModel}`}
-            model={{ id: model.id, name: model.name }}
-            fullModel={`${providerDisplayAlias}/${model.id}`}
-            alias={model.alias}
-            copied={copied}
-            onCopy={copy}
-            onSetAlias={() => {}}
-            onDeleteAlias={() => {
-              if (model.source === "custom") {
-                handleDeleteCustomModel(model.id, "llm", providerStorageAlias);
-              } else {
-                handleDeleteAlias(model.alias);
-              }
-            }}
-            testStatus={modelTestResults[model.id]}
-            onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
-            isTesting={testingModelIds.has(model.id)}
-            isCustom
-            isFree={false}
-            caps={getCaps(`${providerId}/${model.id}`)}
-            thinkingSuffix={resolveThinkingSuffix(model.id)}
-          />
-        ))}
+        {customModelRows.map((model) => {
+          const liveModel = suggestedModels.find((s) => s.id === model.id);
+          const isFree = liveModel !== undefined
+            ? liveModel.isFree
+            : (isFreeNoAuth || model.id.toLowerCase().endsWith("-free") || model.id.toLowerCase().includes("free"));
+          return (
+            <ModelRow
+              key={`${model.source}-${model.fullModel}`}
+              model={{ id: model.id, name: model.name }}
+              fullModel={`${providerDisplayAlias}/${model.id}`}
+              alias={model.alias}
+              copied={copied}
+              onCopy={copy}
+              onSetAlias={() => {}}
+              onDeleteAlias={() => {
+                if (model.source === "custom") {
+                  handleDeleteCustomModel(model.id, "llm", providerStorageAlias);
+                } else {
+                  handleDeleteAlias(model.alias);
+                }
+              }}
+              testStatus={modelTestResults[model.id]}
+              onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
+              isTesting={testingModelIds.has(model.id)}
+              isCustom
+              isFree={isFree}
+              caps={getCaps(`${providerId}/${model.id}`)}
+              thinkingSuffix={resolveThinkingSuffix(model.id)}
+            />
+          );
+        })}
 
         {displayModels.map((model) => {
           const fullModel = `${providerStorageAlias}/${model.id}`;
@@ -1294,6 +1309,10 @@ export default function ProviderDetailPage() {
           const existingAlias = Object.entries(modelAliases).find(
             ([, m]) => m === fullModel || m === oldFormatModel
           )?.[0];
+          const liveModel = suggestedModels.find((s) => s.id === model.id);
+          const isFree = liveModel !== undefined
+            ? liveModel.isFree
+            : (model.isFree || isFreeNoAuth || model.id.toLowerCase().endsWith("-free"));
           return (
             <ModelRow
               key={model.id}
@@ -1307,7 +1326,7 @@ export default function ProviderDetailPage() {
               testStatus={modelTestResults[model.id]}
               onTest={connections.length > 0 || isFreeNoAuth ? () => handleTestModel(model.id) : undefined}
               isTesting={testingModelIds.has(model.id)}
-              isFree={model.isFree}
+              isFree={isFree}
               onDisable={() => handleDisableModel(model.id)}
               caps={getCaps(`${providerId}/${model.id}`)}
               thinkingSuffix={resolveThinkingSuffix(model.id)}
@@ -1505,11 +1524,11 @@ export default function ProviderDetailPage() {
             }}
           >
             {/custom-openai/i.test(getHeaderIconPath()) ? (
-              <CustomCompatibleIcon variant="openai" size={48} className="rounded-lg" />
+              <CustomCompatibleIcon variant="openai" size={34} />
             ) : /custom-anthropic/i.test(getHeaderIconPath()) ? (
-              <CustomCompatibleIcon variant="anthropic" size={48} className="rounded-lg" />
+              <CustomCompatibleIcon variant="anthropic" size={34} />
             ) : /custom-moonshot/i.test(getHeaderIconPath()) ? (
-              <CustomCompatibleIcon variant="moonshot" size={48} className="rounded-lg" />
+              <CustomCompatibleIcon variant="moonshot" size={34} />
             ) : headerImgError || !getHeaderIconPath() ? (
               <span className="text-sm font-bold text-primary">
                 {providerInfo.textIcon || providerInfo.id.slice(0, 2).toUpperCase()}
@@ -1711,14 +1730,30 @@ export default function ProviderDetailPage() {
                 )}
               </div>
 
-              {/* Round Robin toggle */}
+              {/* Account rotation strategy */}
               <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-text-muted font-medium">Round Robin</span>
-                <Toggle
-                  checked={providerStrategy === "round-robin"}
-                  onChange={handleRoundRobinToggle}
-                />
-                {providerStrategy === "round-robin" && (
+                <span className="text-xs text-text-muted font-medium">Strategy</span>
+                <select
+                  value={
+                    isFreePiStrategyPage
+                      ? providerStrategy === "round-robin"
+                        ? "least-loaded"
+                        : providerStrategy || "least-loaded"
+                      : providerStrategy || "fill-first"
+                  }
+                  onChange={(e) => {
+                    const value = e.target.value;
+                    const strategy = value === "fill-first" ? null : value;
+                    setProviderStrategy(strategy);
+                    saveProviderStrategy(strategy, providerStickyLimit || "1");
+                  }}
+                  className="py-1 px-2 text-xs text-text-main bg-background border border-border rounded-md focus:outline-none focus:border-primary"
+                >
+                  {!isFreePiStrategyPage && <option value="fill-first">Fill first</option>}
+                  {!isFreePiStrategyPage && <option value="round-robin">Round robin</option>}
+                  <option value="least-loaded">Slot-aware (least loaded)</option>
+                </select>
+                {!isFreePiStrategyPage && providerStrategy === "round-robin" && (
                   <div className="flex items-center gap-1.5">
                     <span className="text-xs text-text-muted">Sticky:</span>
                     <input

@@ -1,9 +1,11 @@
 import { BaseExecutor } from "./base.js";
+import { repairToolSequence } from "../utils/toolSequence.js";
 import { PROVIDERS, PROVIDER_OAUTH } from "../config/providers.js";
 import { ANTHROPIC_API_VERSION, OPENAI_COMPAT_BASE, ANTHROPIC_COMPAT_BASE, selectAnthropicBeta, mergeAnthropicBeta } from "../providers/shared.js";
 import { resolveOpenAICompatibleApiType } from "../services/provider.js";
 import { OAUTH_ENDPOINTS, buildKimiHeaders, NOUS_ATTRIBUTION } from "../config/appConstants.js";
 import { buildClineHeaders } from "../shared/clineAuth.js";
+import { buildKiroIdentityHeaders } from "../shared/kiroIdentity.js";
 import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { injectReasoningContent } from "../utils/reasoningContentInjector.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
@@ -88,6 +90,34 @@ const REFRESH_GRANTS = Object.fromEntries(
     })
 );
 
+// Replace image parts whose mime type the provider rejects (Cerebras: 400 invalid_multimodal_input
+// on image/gif). The text note keeps the turn coherent instead of failing the whole request.
+function sanitizeImageParts(messages, allowed) {
+  if (!Array.isArray(messages) || !Array.isArray(allowed) || allowed.length === 0) return messages;
+  const ok = new Set(allowed.map((f) => String(f).toLowerCase()));
+  let changed = 0;
+  const out = messages.map((msg) => {
+    if (!msg || !Array.isArray(msg.content)) return msg;
+    const parts = [];
+    for (const part of msg.content) {
+      const url = part?.image_url?.url || part?.image_url;
+      if (part?.type === "image_url" && typeof url === "string" && url.startsWith("data:")) {
+        const m = /^data:image\/([a-z0-9.+-]+)[;,]/i.exec(url);
+        const fmt = m ? m[1].toLowerCase() : "";
+        if (fmt && !ok.has(fmt)) {
+          changed += 1;
+          parts.push({ type: "text", text: `[1 gambar ${fmt} tidak dikirim: format tidak didukung model ini]` });
+          continue;
+        }
+      }
+      parts.push(part);
+    }
+    return { ...msg, content: parts };
+  });
+  if (changed) console.log(`[SANITIZE] ${changed} image part diubah (format tidak didukung provider)`);
+  return out;
+}
+
 export class DefaultExecutor extends BaseExecutor {
   constructor(provider) {
     super(provider, PROVIDERS[provider] || PROVIDERS.openai);
@@ -101,10 +131,30 @@ export class DefaultExecutor extends BaseExecutor {
       if (this.config.quirks?.dropClientMetadata) {
         delete transformed.client_metadata;
       }
-      stripUnsupportedParams(this.provider, model, transformed);
+      // quirk: providers that only accept certain image mime types (Cerebras: no image/gif)
+      if (this.config.quirks?.imageFormats?.length) {
+        transformed.messages = sanitizeImageParts(transformed.messages, this.config.quirks.imageFormats);
+      }
+      // quirk: providers that validate tool_call/tool pairing (Cerebras: 400 wrong_api_format)
+      if (this.config.quirks?.strictToolSequence) {
+        const rep = repairToolSequence(transformed.messages);
+        if (rep.changed) {
+          console.log(`[TOOLSEQ] ${rep.changed} pesan diperbaiki (tool pairing)`);
+          transformed.messages = rep.messages;
+        }
+      }
     }
 
-    return injectReasoningContent({ provider: this.provider, model, body: transformed });
+    // Order matters: inject first (the DeepSeek/Kimi model rules re-add reasoning_content
+    // on every assistant turn), then strip what this provider rejects. Stripping first and
+    // injecting after let the model rule put the field straight back into a provider that
+    // its own strip rule had just removed it from — Mistral answers 422 extra_forbidden
+    // (body.messages[i].assistant.reasoning_content), Groq 400, on every multi-turn call.
+    const injected = injectReasoningContent({ provider: this.provider, model, body: transformed });
+    if (injected && typeof injected === "object") {
+      stripUnsupportedParams(this.provider, model, injected);
+    }
+    return injected;
   }
 
   // Fallback json_schema → json_object for openai-compatible providers without native Structured Output.
@@ -336,7 +386,7 @@ export class DefaultExecutor extends BaseExecutor {
   async refreshKiro(refreshToken, proxyOptions = null) {
     const response = await proxyAwareFetch(PROVIDERS.kiro.tokenUrl, {
       method: "POST",
-      headers: { "Content-Type": "application/json", "Accept": "application/json", "User-Agent": "kiro-cli/1.0.0" },
+      headers: { "Content-Type": "application/json", "Accept": "application/json", ...buildKiroIdentityHeaders({ refreshToken }) },
       body: JSON.stringify({ refreshToken })
     }, proxyOptions);
     if (!response.ok) return null;

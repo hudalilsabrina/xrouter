@@ -33,6 +33,8 @@ import zcode from "./zcode.js";
 import minimaxCode from "./minimax-code.js";
 import minimaxCodeGlobal from "./minimax-code-global.js";
 import nous from "./nous.js";
+import freepi from "./freepi.js";
+import jetbrains from "./jetbrains.js";
 
 // Provider configurations
 const PROVIDERS = {
@@ -65,6 +67,8 @@ const PROVIDERS = {
   "minimax-code": minimaxCode,
   "minimax-code-global": minimaxCodeGlobal,
   nous,
+  freepi,
+  jetbrains,
 };
 
 export { PROVIDERS };
@@ -183,8 +187,10 @@ export async function pollForToken(providerName, deviceCode, codeVerifier, extra
   const result = await provider.pollToken(provider.config, deviceCode, codeVerifier, extraData);
 
   if (result.ok) {
+    const accessToken = result.data.access_token || result.data.accessToken || result.data.token;
     // For device code flows, success is only when we have an access token
-    if (result.data.access_token) {
+    if (accessToken) {
+      if (!result.data.access_token) result.data.access_token = accessToken;
       // Call postExchange to get additional data (copilotToken, userInfo, etc.)
       let extra = null;
       if (provider.postExchange) {
@@ -224,7 +230,10 @@ export async function pollForToken(providerName, deviceCode, codeVerifier, extra
           success: false,
           error: result.data.error,
           errorDescription: result.data.error_description || result.data.message,
-          pending: result.data.error === 'authorization_pending'
+          pending: result.data.error === 'authorization_pending',
+          // Some upstreams (freepi) answer with a server-side back-off instead
+          // of slow_down; the poll loop must honour it or it earns a hard limit.
+          ...(result.data.retry_after ? { retryAfter: result.data.retry_after } : {}),
         };
       } else {
         // Actual error
@@ -237,7 +246,12 @@ export async function pollForToken(providerName, deviceCode, codeVerifier, extra
     }
   }
 
-  return { success: false, error: result.data.error, errorDescription: result.data.error_description };
+  return {
+    success: false,
+    error: result.data.error || result.data.code,
+    errorDescription: result.data.error_description || result.data.message,
+    ...(result.data.retry_after ? { retryAfter: result.data.retry_after } : {}),
+  };
 }
 
 // Run-once guard across the process lifetime
