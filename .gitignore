@@ -132,4 +132,17 @@ gemini.md
 build.bat
 update.bat
 
+# Local dashboard credential (never commit)
+.dashboard-password
 
+# Local proxy / health artifacts from provider farms
+venice-proxies.txt
+venice-health.json
+seal_*.suite.mjs
+unseal_node.mjs
+package-lock.json.pre-*
+
+# Scratch probes & demo assets
+_mid_test.mjs
+.tmp_*.mjs
+public/anim-demo/

@@ -46,12 +46,41 @@ sleep 4
 SMOKE_KEY_FILE="${XR_SMOKE_KEY_FILE:-/root/.hermes/cache/scratch/freepi_key}"
 # The gateway listens on 20129 (20128 is 9router). Probing the wrong port made the
 # smoke test read another service's 200 while this build was serving 503s.
-SMOKE_PORT="${XR_PORT:-20129}"
+# Detect the port actually serving this deployment instead of hardcoding one:
+# on this box xrouter is 20128 and 9router is 20129, so a fixed default either
+# probes nothing (HTTP 000) or another service's 200. Keep XR_PORT as an override.
+SMOKE_PORT="${XR_PORT:-}"
+if [ -z "$SMOKE_PORT" ]; then
+  for candidate in 20128 20129; do
+    if curl -s -o /dev/null --max-time 3 "http://127.0.0.1:${candidate}/api/health"; then
+      SMOKE_PORT="$candidate"
+      break
+    fi
+  done
+  SMOKE_PORT="${SMOKE_PORT:-20128}"
+fi
 # The key file is often absent on this box, which silently turned every deploy into
 # "skipped" — the exact hole that let the v0.1.4 AuthGuard 503 ship unnoticed. Fall
 # back to any active key in the live DB so the chat path is always exercised.
 SMOKE_KEY=""
-if [ -r "$SMOKE_KEY_FILE" ]; then
+# An API key from another gateway answers "model not allowed" (insufficient_quota),
+# which reads like a broken deploy. Prefer this deployment's own key.
+if [ -z "$SMOKE_KEY" ]; then
+  DATA_DIR_ENV_EARLY="$(sed -n 's/^DATA_DIR=//p' .env 2>/dev/null | head -1)"
+  DB_FILE_EARLY="${XR_DB_FILE:-${DATA_DIR_ENV_EARLY:-/opt/xrouter-data}/db/data.sqlite}"
+  SMOKE_KEY="$(python3 - "$DB_FILE_EARLY" <<'PY' 2>/dev/null || true
+import sqlite3, sys
+try:
+    c = sqlite3.connect(sys.argv[1])
+    row = c.execute("SELECT key FROM apiKeys WHERE isActive=1 AND name='quick-main' LIMIT 1").fetchone() \
+        or c.execute("SELECT key FROM apiKeys WHERE isActive=1 LIMIT 1").fetchone()
+    print(row[0] if row else "")
+except Exception:
+    print("")
+PY
+)"
+fi
+if [ -z "$SMOKE_KEY" ] && [ -r "$SMOKE_KEY_FILE" ]; then
   SMOKE_KEY="$(tr -d '\r\n' < "$SMOKE_KEY_FILE")"
 fi
 if [ -z "$SMOKE_KEY" ]; then
